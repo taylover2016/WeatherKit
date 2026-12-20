@@ -1,4 +1,4 @@
-name: WeatherKit Stable Auto Deploy
+name: WeatherKit Auto Deploy (WK2/WK3)
 
 on:
   schedule:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: "Redeploy current stable release even if it already has a production record"
+        description: "Redeploy pinned upstream release even if it already has a production record"
         required: false
         default: false
         type: boolean
@@ -26,7 +26,9 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       UPSTREAM: NSRingo/WeatherKit
-      PATCH_REVISION: "3"
+      PATCH_REVISION: "4"
+      UPSTREAM_TAG: v4.0.0-beta5
+      UPSTREAM_COMMIT: 55b22c3a58833eceea4d71d747cdd22acf873446
       CLOUDFLARE_PROJECT: weatherkit
       CLOUDFLARE_BRANCH: main
       PRODUCTION_ENDPOINT: weatherkit-352.pages.dev
@@ -38,13 +40,13 @@ jobs:
           node-version: 24
           package-manager-cache: false
 
-      - name: Resolve latest stable upstream release
+      - name: Resolve verified upstream release
         id: release
         shell: bash
         run: |
           set -euo pipefail
 
-          TAG=$(gh api "repos/${UPSTREAM}/releases/latest" --jq '.tag_name')
+          TAG="$UPSTREAM_TAG"
           CONTROL_TAG="weatherkit-prod-${TAG}-r${PATCH_REVISION}"
           FORCE="${{ github.event.inputs.force || 'false' }}"
 
@@ -65,7 +67,7 @@ jobs:
           echo "release_exists=$RELEASE_EXISTS" >> "$GITHUB_OUTPUT"
           echo "should_deploy=$SHOULD_DEPLOY" >> "$GITHUB_OUTPUT"
 
-          echo "Upstream stable: $TAG"
+          echo "Upstream pinned: $TAG"
           echo "Production record: $CONTROL_TAG"
           echo "Deploy required: $SHOULD_DEPLOY"
 
@@ -73,7 +75,7 @@ jobs:
         if: steps.release.outputs.should_deploy != 'true'
         run: echo "Production already records ${{ steps.release.outputs.control_tag }}; nothing to do."
 
-      - name: Clone exact upstream stable tag
+      - name: Clone complete verified upstream tag
         if: steps.release.outputs.should_deploy == 'true'
         shell: bash
         run: |
@@ -91,8 +93,22 @@ jobs:
         run: |
           set -euo pipefail
           SHA=$(git -C upstream rev-parse HEAD)
+          test "$SHA" = "$UPSTREAM_COMMIT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "Upstream commit: $SHA"
+
+      - name: Install upstream dependencies
+        if: steps.release.outputs.should_deploy == 'true'
+        working-directory: upstream
+        run: npm ci
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
+
+      - name: Run upstream WK3 regression tests (unmodified source)
+        if: steps.release.outputs.should_deploy == 'true'
+        working-directory: upstream
+        run: |
+          node --test tests/honoWorkerAdapter.test.mjs tests/severeWeatherRewriteModules.test.mjs tests/weatherKit3.test.mjs tests/weatherKit3JSON.test.mjs tests/weatherKit3WeatherReplacement.test.mjs
 
       - name: Apply fixed US AQI production policy
         if: steps.release.outputs.should_deploy == 'true'
@@ -103,9 +119,12 @@ jobs:
           cat > /tmp/weatherkit-comparison.patch <<'PATCH'
           --- a/src/process/Response.mjs
           +++ b/src/process/Response.mjs
-          @@ -371,12 +371,29 @@
-          +    // Custom deployment policy: force US AQI after Settings resolution.
-          +    // This intentionally overrides URL/BoxJs/database precedence.
+          @@ -609,15 +609,32 @@
+               const needPollutants = isPollutantEmpty && !!(injectedPollutants?.metadata && !injectedPollutants.metadata.temporarilyUnavailable);
+           
+               // Step3. 根据污染物补齐情况与替换配置，决定是否注入 AQI 指数
+          +    // Personal deployment policy, shared by WK2 and WK3 (FlatBuffer and JSON).
+          +    // Always use the same local AQI policy after upstream Settings resolution.
           +    Settings.AirQuality ??= {};
           +    Settings.AirQuality.Current ??= {};
           +    Settings.AirQuality.Current.Index ??= {};
@@ -118,13 +137,12 @@ jobs:
           +
                const needInjectIndex = needPollutants || Settings?.AirQuality?.Current?.Index?.Replace?.some(scaleName => AirQuality.ScaleMatches(airQuality?.scale, scaleName));
                const injectedIndex = needInjectIndex ? await InjectIndex(injectedPollutants, Settings, enviroments) : injectedPollutants;
-
-          -    // Step4. 计算昨日对比是否需要重算；若未知则注入昨日对比结果
-          +    // Step4. 计算昨日对比是否需要重算；若未知且 Comparison 启用则注入昨日对比结果
-          +    const comparisonEnabled = Settings?.AirQuality?.Comparison?.Enabled ?? true;
+           
+               // Step4. 计算昨日对比是否需要重算；若未知则注入昨日对比结果
                const weatherKitComparison = airQuality?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
                const previousDayComparison = needInjectIndex && Settings?.AirQuality?.Comparison?.ReplaceWhenCurrentChange ? AirQuality.Config.CompareCategoryIndexes.UNKNOWN : weatherKitComparison;
           -    const needInjectComparison = previousDayComparison === AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
+          +    const comparisonEnabled = Settings?.AirQuality?.Comparison?.Enabled ?? true;
           +    const needInjectComparison = comparisonEnabled && previousDayComparison === AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
                const currentIndexProvider = needInjectIndex ? Settings?.AirQuality?.Current?.Index?.Provider : "WeatherKit";
           -    const injectedComparison = needInjectComparison ? await InjectComparison(injectedIndex, currentIndexProvider, Settings, Caches, enviroments) : { ...injectedIndex, previousDayComparison: weatherKitComparison };
@@ -133,13 +151,10 @@ jobs:
           +        : needInjectComparison
           +          ? await InjectComparison(injectedIndex, currentIndexProvider, Settings, Caches, enviroments)
           +          : { ...injectedIndex, previousDayComparison: weatherKitComparison };
-
+           
                // Step5. 收集各阶段元数据，拼接最终 providerName 展示文案
                const weatherKitMetadata = airQuality?.metadata;
           PATCH
-
-          # Strip the YAML indentation that protects the heredoc inside this workflow file.
-          sed -i 's/^          //' /tmp/weatherkit-comparison.patch
 
           git -C upstream apply --check /tmp/weatherkit-comparison.patch
           git -C upstream apply /tmp/weatherkit-comparison.patch
@@ -157,58 +172,123 @@ jobs:
           set -euo pipefail
           mkdir -p artifacts
 
-          cat > artifacts/iRingo-WeatherKit-Rewrite-Custom-v6.stoverride <<'OVERRIDE'
-          name: " iRingo: 🌤 WeatherKit (Rewrite · Custom v6)"
+          cat > artifacts/iRingo-WeatherKit-Rewrite-Custom-v7.stoverride <<'OVERRIDE'
+          name: " iRingo: 🌤 WeatherKit (Rewrite · Custom v7)"
           desc: |-
-            NSRingo WeatherKit stable backend with minimal custom patch.
-            Custom endpoint: weatherkit-352.pages.dev
-            AirQuality algorithm: WAQI_InstantCast_US
-            AirQuality replace target: EU.EAQI -> US AQI
-            AirQuality comparison: disabled
+            iOS 18 & macOS 15 & watchOS 11
+            1.解锁全部天气功能
+            2.修改空气质量数据
+            3.修改下一小时降水数据
+            4.修改天气数据
+            5.修改天气预警数据
+            Backend: pinned v4.0.0-beta5 (WK2/WK3)
+            AirQuality: WAQI_InstantCast_US, comparison disabled
           openUrl: "http://boxjs.com/#/app/iRingo.WeatherKit"
           author: |-
-            VirgilClyne
-            WordlessEcho
-            001
-            hhh2210
-            Custom deployment
+            VirgilClyne[https://github.com/VirgilClyne]
+            WordlessEcho[https://github.com/WordlessEcho]
+            001[https://github.com/001ProMax]
+            hhh2210[https://github.com/hhh2210]
           homepage: "https://NSRingo.github.io/guide/Weather/weather-kit"
           icon: "https://developer.apple.com/assets/elements/icons/weatherkit/weatherkit-128x128.png"
           category: " iRingo"
-
+          
           rules:
             - DOMAIN,weather-analytics-events.apple.com,REJECT-DROP
             - DOMAIN-SUFFIX,tthr.apple.com,REJECT-DROP
             - DOMAIN,tether.edge.apple,REJECT-DROP
-            - AND,((OR,((IP-ASN,714,no-resolve),(IP-ASN,6185,no-resolve))),(PROTOCOL,QUIC)),REJECT-DROP
-
+            - AND,((OR,((IP-ASN,714,no-resolve),(IP-ASN,6185,no-resolve))),(PROTOCOL,QUIC),(NOT,((DOMAIN,mask-api.icloud.com)))),REJECT-DROP
+          
           http:
             mitm:
               - "weatherkit.apple.com"
             url-rewrite:
+              # 🌤 WeatherKit.api.v1.availability.response
               - ^https?:\/\/weatherkit\.apple\.com\/api\/v1\/availability\/ https://weatherkit-352.pages.dev/weatherkit.apple.com/api/v1/availability/ transparent
+              # WeatherKit air quality scale request (upstream Request handler)
+              - ^https?:\/\/weatherkit\.apple\.com\/api\/v1\/airQualityScale\/ https://weatherkit-352.pages.dev/weatherkit.apple.com/api/v1/airQualityScale/ transparent
+              # 🌤 WeatherKit.api.v2.weather.response
               - '^https?:\/\/weatherkit\.apple\.com\/api\/v2\/weather\/([^?]+)\?(.+)$ https://weatherkit-352.pages.dev/weatherkit.apple.com/api/v2/weather/$1?$2&AirQuality.Current.Index.Provider=Calculate&AirQuality.Current.Index.Replace=EU.EAQI&AirQuality.Calculate.Algorithm=WAQI_InstantCast_US&AirQuality.Comparison.Enabled=false&Storage=Argument transparent'
               - '^https?:\/\/weatherkit\.apple\.com\/api\/v2\/weather\/([^?]+)$ https://weatherkit-352.pages.dev/weatherkit.apple.com/api/v2/weather/$1?AirQuality.Current.Index.Provider=Calculate&AirQuality.Current.Index.Replace=EU.EAQI&AirQuality.Calculate.Algorithm=WAQI_InstantCast_US&AirQuality.Comparison.Enabled=false&Storage=Argument transparent'
+              # WeatherKit WK3 (iOS 27.3+)
+              - '^https?:\/\/weatherkit\.apple\.com\/api\/v3\/weather\/([^?]+)\?(.+)$ https://weatherkit-352.pages.dev/weatherkit.apple.com/api/v3/weather/$1?$2&AirQuality.Current.Index.Provider=Calculate&AirQuality.Current.Index.Replace=EU.EAQI&AirQuality.Calculate.Algorithm=WAQI_InstantCast_US&AirQuality.Comparison.Enabled=false&Storage=Argument transparent'
+              - '^https?:\/\/weatherkit\.apple\.com\/api\/v3\/weather\/([^?]+)$ https://weatherkit-352.pages.dev/weatherkit.apple.com/api/v3/weather/$1?AirQuality.Current.Index.Provider=Calculate&AirQuality.Current.Index.Replace=EU.EAQI&AirQuality.Calculate.Algorithm=WAQI_InstantCast_US&AirQuality.Comparison.Enabled=false&Storage=Argument transparent'
+              # 🌤 WeatherKit.api.v1.weatherAlerts.response
               - ^https?:\/\/weatherkit\.apple\.com\/api\/v1\/weatherAlerts\?([^#]*&ids=[^&#]*-[0-9]{9}(?:&[^#]*)?)$ https://weatherkit-352.pages.dev/weatherkit.apple.com/api/v1/weatherAlerts?$1 transparent
               - ^https?:\/\/weatherkit\.apple\.com\/api\/v1\/weatherAlerts\?([^#]*&ids=-?[0-9]+(?:\.[0-9]+)?,-?[0-9]+(?:\.[0-9]+)?(?:&[^#]*)?)$ https://weatherkit-352.pages.dev/weatherkit.apple.com/api/v1/weatherAlerts?$1 transparent
           OVERRIDE
 
-          sed -i 's/^          //' artifacts/iRingo-WeatherKit-Rewrite-Custom-v6.stoverride
+          test -s artifacts/iRingo-WeatherKit-Rewrite-Custom-v7.stoverride
+          grep -Fq 'weatherkit-352.pages.dev' artifacts/iRingo-WeatherKit-Rewrite-Custom-v7.stoverride
+          grep -Fq 'AirQuality.Current.Index.Provider=Calculate' artifacts/iRingo-WeatherKit-Rewrite-Custom-v7.stoverride
+          grep -Fq 'AirQuality.Current.Index.Replace=EU.EAQI' artifacts/iRingo-WeatherKit-Rewrite-Custom-v7.stoverride
+          grep -Fq 'AirQuality.Calculate.Algorithm=WAQI_InstantCast_US' artifacts/iRingo-WeatherKit-Rewrite-Custom-v7.stoverride
+          grep -Fq 'AirQuality.Comparison.Enabled=false' artifacts/iRingo-WeatherKit-Rewrite-Custom-v7.stoverride
+          grep -Fq 'Storage=Argument' artifacts/iRingo-WeatherKit-Rewrite-Custom-v7.stoverride
+          grep -Fq '/api/v3/weather/' artifacts/iRingo-WeatherKit-Rewrite-Custom-v7.stoverride
+          grep -Fq 'mask-api.icloud.com' artifacts/iRingo-WeatherKit-Rewrite-Custom-v7.stoverride
 
-          test -s artifacts/iRingo-WeatherKit-Rewrite-Custom-v6.stoverride
-          grep -Fq 'weatherkit-352.pages.dev' artifacts/iRingo-WeatherKit-Rewrite-Custom-v6.stoverride
-          grep -Fq 'AirQuality.Current.Index.Provider=Calculate' artifacts/iRingo-WeatherKit-Rewrite-Custom-v6.stoverride
-          grep -Fq 'AirQuality.Current.Index.Replace=EU.EAQI' artifacts/iRingo-WeatherKit-Rewrite-Custom-v6.stoverride
-          grep -Fq 'AirQuality.Calculate.Algorithm=WAQI_InstantCast_US' artifacts/iRingo-WeatherKit-Rewrite-Custom-v6.stoverride
-          grep -Fq 'AirQuality.Comparison.Enabled=false' artifacts/iRingo-WeatherKit-Rewrite-Custom-v6.stoverride
-          grep -Fq 'Storage=Argument' artifacts/iRingo-WeatherKit-Rewrite-Custom-v6.stoverride
-
-      - name: Install upstream dependencies
+      - name: Verify customized WK3 behavior
         if: steps.release.outputs.should_deploy == 'true'
         working-directory: upstream
-        run: npm ci
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > tests/custom-production-policy.test.mjs <<'TEST'
+          import assert from "node:assert/strict";
+          import test from "node:test";
+          import { Builder, ByteBuffer } from "flatbuffers";
+          import { WK3 } from "@nsringo/weatherkit";
+          import HonoWorkerAdapter from "../src/class/HonoWorkerAdapter.mjs";
+          
+          globalThis.$environment = { "surge-version": "test" };
+          globalThis.$persistentStore = { read: () => null, write: () => true };
+          const { Response } = await import("../src/process/Response.mjs");
+          const { default: WeatherKit3 } = await import("../src/class/WeatherKit3.mjs");
+          
+          test("custom Pages hostname preserves WK2, WK3, and query", () => {
+              for (const version of ["v2", "v3"]) {
+                  const path = "/api/" + version + "/weather/en-US/30/120";
+                  const query = "?country=CN&dataSets=airQuality";
+                  const target = HonoWorkerAdapter.routeRewrite(new URL("https://weatherkit-352.pages.dev/weatherkit.apple.com" + path + query), "weatherkit.apple.com" + path);
+                  assert.equal(target.href, "https://weatherkit.apple.com" + path + query);
+              }
+          });
+          
+          const aq = {
+              metadata: { providerName: "Apple", sourceType: "STATION", temporarilyUnavailable: false, reportedTime: 1800000000, readTime: 1800000000, latitude: 30, longitude: 120 },
+              scale: "HJ6332012", index: 60, categoryIndex: 2, isSignificant: false,
+              primaryPollutant: "PM2_5", previousDayComparison: "BETTER",
+              pollutants: [{ pollutantType: "PM2_5", amount: 25, units: "MICROGRAMS_PER_CUBIC_METER" }]
+          };
+          function request() {
+              // Deliberately conflicting settings: production policy must override these.
+              globalThis.$argument = {LogLevel: "OFF", Storage: "Argument", DataSets: ["airQuality"], AirQuality: {Current: {Index: {Provider: "Calculate", Replace: []}}, Calculate: {Algorithm: "EU_EAQI"}, Comparison: {ReplaceWhenCurrentChange: true}}};
+              globalThis.$httpClient = { get: () => assert.fail("unexpected provider request") };
+              globalThis.$request = {method:"GET", headers: {}, url:"https://weatherkit.apple.com/api/v3/weather/en-US/30/120?country=CN&dataSets=airQuality"};
+              return globalThis.$request;
+          }
+          function verify(product) {
+              assert.equal(product.scale, "EPA_NowCast");
+              assert.equal(product.previousDayComparison, "UNKNOWN");
+              assert.ok(Number.isFinite(product.index));
+          }
+          test("fixed US AQI in WK3 JSON", async () => {
+              const result = await Response(request(), {status:200, headers:{"Content-Type":"application/json"}, body:JSON.stringify({airQuality:aq})});
+              verify(JSON.parse(result.body).airQuality);
+          });
+          test("fixed US AQI in WK3 FlatBuffer", async () => {
+              const builder = new Builder(4096);
+              const offset = WK3.Codec.encode("AirQuality", builder, aq);
+              WK3.Weather.startWeather(builder);
+              WK3.Weather.addAirQuality(builder, offset);
+              builder.finish(WK3.Weather.endWeather(builder));
+              const result = await Response(request(), {status:200,headers:{"Content-Type":"application/vnd.apple.flatbuffer;messageType=WK3.Weather"},bodyBytes:builder.asUint8Array().slice()});
+              const decoded = WeatherKit3.decode(new ByteBuffer(result.body), ["airQuality"]);
+              verify(decoded.airQuality);
+          });
+          TEST
+          node --test tests/custom-production-policy.test.mjs
 
       - name: Build upstream scripts
         if: steps.release.outputs.should_deploy == 'true'
@@ -257,13 +337,13 @@ jobs:
           Automated WeatherKit production deployment record.
 
           - Upstream: $UPSTREAM
-          - Stable tag: $TAG
+          - Verified tag: $TAG
           - Upstream commit: $SHA
           - Custom patch revision: $PATCH_REVISION
           - Production endpoint: $PRODUCTION_ENDPOINT
           - Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
 
-          Production was built from the clean upstream stable tag with a server-side fixed US AQI policy. Response.mjs forces Calculate + WAQI_InstantCast_US for EU.EAQI/HJ6332012 and disables comparison after Settings resolution; the existing v6 Stash Override remains compatible.
+          Production was built from the complete verified upstream tag with a server-side fixed US AQI policy. Response.mjs forces Calculate + WAQI_InstantCast_US for EU.EAQI/HJ6332012 and disables comparison after Settings resolution; the matching Custom v7 Stash Rewrite supports both WK2 and WK3 while retaining the existing endpoint.
           NOTES
 
       - name: Deploy directly to existing Cloudflare Pages production
