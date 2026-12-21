@@ -15,7 +15,7 @@ export default new Hono()
         switch (typeof $response) {
             case "undefined":
                 $response = await fetch($request);
-                $response = await Response($request, $response);
+                $response = await Response($request, $response, { personalUSPolicy: true });
                 break;
             case "object":
                 break;
