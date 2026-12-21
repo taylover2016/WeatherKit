@@ -16,7 +16,7 @@ import parseWeatherKitURL from "../function/parseWeatherKitURL.mjs";
 import providerNameToLogo from "../function/providerNameToLogo.mjs";
 import setENV from "../function/setENV.mjs";
 /***************** Processing *****************/
-export async function Response($request, $response) {
+export async function Response($request, $response, { personalUSPolicy = false } = {}) {
     // 解构URL
     const url = new URL($request.url);
     Console.info(`url: ${url.toJSON()}`);
@@ -30,7 +30,33 @@ export async function Response($request, $response) {
      * 设置
      * @type {{Settings: import('./types').Settings}}
      */
-    const { Settings, Caches, Configs } = setENV("iRingo", "WeatherKit", database);
+    const { Settings: upstreamSettings, Caches, Configs } = setENV("iRingo", "WeatherKit", database);
+    // Personal Pages deployment only. Do not change the behavior of upstream
+    // modules or callers that do not opt in, including their regression tests.
+    const Settings = personalUSPolicy
+        ? {
+            ...upstreamSettings,
+            AirQuality: {
+                ...upstreamSettings.AirQuality,
+                Current: {
+                    ...upstreamSettings.AirQuality?.Current,
+                    Index: {
+                        ...upstreamSettings.AirQuality?.Current?.Index,
+                        Provider: "Calculate",
+                        Replace: ["EU.EAQI", "HJ6332012"],
+                    },
+                },
+                Calculate: {
+                    ...upstreamSettings.AirQuality?.Calculate,
+                    Algorithm: "WAQI_InstantCast_US",
+                },
+                Comparison: {
+                    ...upstreamSettings.AirQuality?.Comparison,
+                    Enabled: false,
+                },
+            },
+        }
+        : upstreamSettings;
     Console.logLevel = Settings.LogLevel;
     // 创建空数据
     let body = {};
@@ -615,9 +641,14 @@ async function InjectAirQuality(airQuality, Settings, Caches, enviroments) {
     // Step4. 计算昨日对比是否需要重算；若未知则注入昨日对比结果
     const weatherKitComparison = airQuality?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
     const previousDayComparison = needInjectIndex && Settings?.AirQuality?.Comparison?.ReplaceWhenCurrentChange ? AirQuality.Config.CompareCategoryIndexes.UNKNOWN : weatherKitComparison;
-    const needInjectComparison = previousDayComparison === AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
+    const comparisonEnabled = Settings?.AirQuality?.Comparison?.Enabled ?? true;
+    const needInjectComparison = comparisonEnabled && previousDayComparison === AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
     const currentIndexProvider = needInjectIndex ? Settings?.AirQuality?.Current?.Index?.Provider : "WeatherKit";
-    const injectedComparison = needInjectComparison ? await InjectComparison(injectedIndex, currentIndexProvider, Settings, Caches, enviroments) : { ...injectedIndex, previousDayComparison: weatherKitComparison };
+    const injectedComparison = !comparisonEnabled
+        ? { ...injectedIndex, previousDayComparison: AirQuality.Config.CompareCategoryIndexes.UNKNOWN }
+        : needInjectComparison
+          ? await InjectComparison(injectedIndex, currentIndexProvider, Settings, Caches, enviroments)
+          : { ...injectedIndex, previousDayComparison: weatherKitComparison };
 
     // Step5. 收集各阶段元数据，拼接最终 providerName 展示文案
     const weatherKitMetadata = airQuality?.metadata;
