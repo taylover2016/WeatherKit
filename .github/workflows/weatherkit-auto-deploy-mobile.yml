@@ -1,0 +1,66 @@
+name: WeatherKit Stable Auto Deploy
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  deployments: write
+concurrency:
+  group: weatherkit-production
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CLOUDFLARE_PROJECT: weatherkit
+    steps:
+      - name: Checkout actual main source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install dependencies
+        run: npm ci
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
+          PUPPETEER_SKIP_DOWNLOAD: "true"
+      - name: Verify source and run regression tests
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -f src/class/WeatherKit3.mjs
+          grep -Fq 'personalUSPolicy: true' src/Hono.js
+          node --test tests/honoWorkerAdapter.test.mjs tests/severeWeatherRewriteModules.test.mjs tests/weatherKit3.test.mjs tests/weatherKit3JSON.test.mjs tests/weatherKit3WeatherReplacement.test.mjs tests/custom-production-policy.test.mjs
+      - name: Build and verify Pages Functions
+        run: |
+          npm run build
+          npx --yes wrangler@4 pages functions build functions --outfile="$RUNNER_TEMP/weatherkit-pages-worker.js"
+      - name: Prepare source backup
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/weatherkit-backup"
+          git archive --format=tar.gz --output="$RUNNER_TEMP/weatherkit-backup/WeatherKit-source.tar.gz" HEAD
+          jq -n --arg commit "$GITHUB_SHA" --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" '{commit:$commit,workflow:$run,policy:"US AQI / comparison disabled"}' > "$RUNNER_TEMP/weatherkit-backup/manifest.json"
+      - name: Deploy to existing Cloudflare Pages
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: npx --yes wrangler@4 pages deploy pages --project-name="$CLOUDFLARE_PROJECT" --branch=main
+      - name: Record successful deployment and backup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="weatherkit-prod-main-${GITHUB_SHA:0:12}"
+          BACKUP="$RUNNER_TEMP/weatherkit-backup"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$BACKUP/WeatherKit-source.tar.gz" "$BACKUP/manifest.json" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$BACKUP/WeatherKit-source.tar.gz" "$BACKUP/manifest.json" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "WeatherKit Production ${GITHUB_SHA:0:12}" --notes "Built and deployed directly from main commit $GITHUB_SHA." --latest=false
+          fi
+          echo "Deployed main commit $GITHUB_SHA to weatherkit-352.pages.dev" >> "$GITHUB_STEP_SUMMARY"
